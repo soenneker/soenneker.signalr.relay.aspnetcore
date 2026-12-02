@@ -8,7 +8,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.SignalR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Soenneker.SignalR.Relay.AspNetCore;
+using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 
 namespace Soenneker.SignalR.Relay.AspNetCore.Tests;
 

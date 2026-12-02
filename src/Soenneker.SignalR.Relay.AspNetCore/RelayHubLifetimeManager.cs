@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Protocol;
 using Microsoft.Extensions.DependencyInjection;
+using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Soenneker.SignalR.Relay.AspNetCore;

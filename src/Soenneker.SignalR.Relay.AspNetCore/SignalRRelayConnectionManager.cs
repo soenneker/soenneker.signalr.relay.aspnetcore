@@ -8,6 +8,7 @@ using System.Text;
 using Microsoft.Azure.SignalR.Management;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Azure.SignalR;
+using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 
 namespace Soenneker.SignalR.Relay.AspNetCore;
 
@@ -16,10 +17,6 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     private readonly Dictionary<string, ServiceManager> _managers = connectionStrings.ToDictionary(endpoint => endpoint,
         endpoint => new ServiceManagerBuilder().WithOptions(options => options.ConnectionString = endpoint).BuildServiceManager());
 
-    public void Dispose()
-    {
-        foreach (var manager in _managers.Values) manager.Dispose();
-    }
 
     public async Task<bool> ExistsAsync(string hub, string connectionId, CancellationToken cancellationToken = default) =>
         await FindOwner(hub, connectionId, cancellationToken) is not null;
@@ -174,5 +171,14 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     {
         await using var context = await _managers[endpoint].CreateHubContextAsync(hub, token);
         await context.ClientManager.CloseConnectionAsync(connectionId, reason, token);
+    }
+
+    public void Dispose()
+    {
+        foreach (var manager in _managers.Values)
+        {
+
+            manager.Dispose();
+        }
     }
 }

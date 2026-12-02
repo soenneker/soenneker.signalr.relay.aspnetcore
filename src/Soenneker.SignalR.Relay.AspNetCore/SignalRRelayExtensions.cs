@@ -1,6 +1,7 @@
 using Soenneker.SignalR.Relay.AspNetCore;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Azure.SignalR;
+using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
