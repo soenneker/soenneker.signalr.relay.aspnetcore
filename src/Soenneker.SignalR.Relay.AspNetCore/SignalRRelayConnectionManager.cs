@@ -12,10 +12,10 @@ using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 
 namespace Soenneker.SignalR.Relay.AspNetCore;
 
-internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, IHttpClientFactory clients) : ISignalRRelayConnectionManager, IDisposable
+internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, IHttpClientFactory clients) : ISignalRRelayConnectionManager, IDisposable, IAsyncDisposable
 {
-    private readonly Dictionary<string, ServiceManager> _managers = connectionStrings.ToDictionary(endpoint => endpoint,
-        endpoint => new ServiceManagerBuilder().WithOptions(options => options.ConnectionString = endpoint).BuildServiceManager());
+    private readonly Dictionary<string, RelayManagementContexts> _contexts = connectionStrings.ToDictionary(endpoint => endpoint,
+        endpoint => new RelayManagementContexts(new ServiceManagerBuilder().WithOptions(options => options.ConnectionString = endpoint).BuildServiceManager()));
 
 
     public async Task<bool> ExistsAsync(string hub, string connectionId, CancellationToken cancellationToken = default) =>
@@ -83,8 +83,8 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     public async Task<T> InvokeAsync<T>(string hub, string connectionId, string method, object?[] arguments, CancellationToken cancellationToken = default)
     {
         var owner = await FindOwner(hub, connectionId, cancellationToken) ?? throw new KeyNotFoundException("Connection is offline.");
-        await using var context = await _managers[owner].CreateHubContextAsync(hub, cancellationToken);
-        return await context.Clients.Client(connectionId).InvokeCoreAsync<T>(method, arguments, cancellationToken);
+        return await _contexts[owner].UseAsync(hub, cancellationToken,
+            context => context.Clients.Client(connectionId).InvokeCoreAsync<T>(method, arguments, cancellationToken));
     }
 
     private async Task OnOwner(string hub, string connectionId, Func<ServiceHubContext, CancellationToken, Task> action, bool allowAbsent, CancellationToken token)
@@ -95,8 +95,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
             if (allowAbsent) return;
             throw new KeyNotFoundException("Connection is offline.");
         }
-        await using var context = await _managers[owner].CreateHubContextAsync(hub, token);
-        await action(context, token);
+        await _contexts[owner].UseAsync(hub, token, context => action(context, token));
     }
 
     private async Task<string?> FindOwner(string hub, string id, CancellationToken token)
@@ -137,8 +136,8 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     {
         try
         {
-            await using var context = await _managers[endpoint].CreateHubContextAsync(hub, token);
-            return (endpoint, await context.ClientManager.ConnectionExistsAsync(id, token), null);
+            var found = await _contexts[endpoint].UseAsync(hub, token, context => context.ClientManager.ConnectionExistsAsync(id, token));
+            return (endpoint, found, null);
         }
         catch (Exception error)
         {
@@ -167,18 +166,10 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         return OnAll(endpoint => CloseOnEndpoint(endpoint, hub, connectionId, reason, cancellationToken), cancellationToken);
     }
 
-    private async Task CloseOnEndpoint(string endpoint, string hub, string connectionId, string reason, CancellationToken token)
-    {
-        await using var context = await _managers[endpoint].CreateHubContextAsync(hub, token);
-        await context.ClientManager.CloseConnectionAsync(connectionId, reason, token);
-    }
+    private Task CloseOnEndpoint(string endpoint, string hub, string connectionId, string reason, CancellationToken token) =>
+        _contexts[endpoint].UseAsync(hub, token, context => context.ClientManager.CloseConnectionAsync(connectionId, reason, token));
 
-    public void Dispose()
-    {
-        foreach (var manager in _managers.Values)
-        {
+    public ValueTask DisposeAsync() => new(Task.WhenAll(_contexts.Values.Select(cache => cache.DisposeAsync().AsTask())));
 
-            manager.Dispose();
-        }
-    }
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 }

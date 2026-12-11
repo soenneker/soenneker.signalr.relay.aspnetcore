@@ -98,6 +98,41 @@ public sealed class MultiRelayManagementTests
         finally { await owner.StopAsync(); await replica.StopAsync(); }
     }
 
+    [Test]
+    public async Task ConcurrentProbesFinishBeforeManagerDisposal()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using var endpoint = await StartEndpoint(() => { }, async (_, _) =>
+        {
+            if (Interlocked.Increment(ref calls) == 4) entered.TrySetResult();
+            await release.Task.WaitAsync(timeout.Token);
+            return true;
+        });
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSignalR().AddSignalRRelay(
+            $"Endpoint={endpoint.Urls.Single()};AccessKey=local-test-endpoint-key-000000000000000001;");
+        await using var api = builder.Build();
+        var manager = api.Services.GetRequiredService<ISignalRRelayConnectionManager>();
+        try
+        {
+            var lookups = Task.WhenAll(Enumerable.Range(0, 4).Select(i => manager.ExistsAsync("apphub", i.ToString(), timeout.Token)));
+            await entered.Task.WaitAsync(timeout.Token);
+            var disposal = ((IAsyncDisposable)manager).DisposeAsync().AsTask();
+            await Assert.That(disposal.IsCompleted).IsFalse();
+            release.TrySetResult();
+            await Assert.That((await lookups).All(found => found)).IsTrue();
+            await disposal.WaitAsync(timeout.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await endpoint.StopAsync();
+        }
+    }
+
     private static async Task<WebApplication> StartEndpoint(Action recordDelete, Func<HttpContext, string, Task<bool>>? lookup = null)
     {
         var builder = WebApplication.CreateBuilder();
