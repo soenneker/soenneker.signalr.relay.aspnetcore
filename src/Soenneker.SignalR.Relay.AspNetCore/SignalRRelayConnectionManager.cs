@@ -104,15 +104,13 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         token.ThrowIfCancellationRequested();
         using var probes = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var pending = connectionStrings.Select(endpoint => ProbeOwner(endpoint, hub, id, probes.Token)).ToList();
+        var pending = connectionStrings.Select(endpoint => ProbeOwner(endpoint, hub, id, probes.Token));
         var checkedOrigins = new List<Uri>();
         var failures = new Dictionary<Uri, Exception>();
         try
         {
-            while (pending.Count > 0)
+            await foreach (var completed in Task.WhenEach(pending).WithCancellation(token))
             {
-                var completed = await Task.WhenAny(pending).WaitAsync(token);
-                pending.Remove(completed);
                 var (endpoint, ownsConnection, error) = await completed;
                 token.ThrowIfCancellationRequested();
                 if (ownsConnection) return endpoint;
@@ -125,7 +123,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         finally
         {
             // Relay-generated connection IDs identify a single owner. A slow replica must not delay delivery there.
-            if (pending.Count > 0) probes.Cancel();
+            probes.Cancel();
         }
 
         if (failures.Count > 0) throw new RelayManagementException(checkedOrigins, failures);
