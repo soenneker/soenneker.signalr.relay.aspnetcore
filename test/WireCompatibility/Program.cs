@@ -1,3 +1,6 @@
+using Microsoft.AspNetCore.Authentication;
+using System.Security.Claims;
+using System.Net;
 using System.Diagnostics;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Http.Connections;
@@ -21,13 +24,38 @@ if (idleTest)
 else
 #endif
     builder.Services.AddSignalR().AddSignalRRelay(connectionString);
+if (idleTest)
+{
+    builder.Services.AddAuthentication("test").AddCookie("test", options =>
+        options.Events.OnRedirectToLogin = context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return Task.CompletedTask;
+        });
+    builder.Services.AddAuthorization();
+}
 await using var api = builder.Build();
-api.MapHub<CompatibilityHub>("/app");
+if (idleTest)
+{
+    api.MapPost("/test-login", (HttpContext context) => context.SignInAsync("test",
+        new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "wire-user")], "test"))));
+    api.MapHub<CompatibilityHub>("/app", options => options.EnableAuthenticationRefresh = true).RequireAuthorization();
+}
+else api.MapHub<CompatibilityHub>("/app");
 await api.StartAsync(token);
 
 using var http = new HttpClient { BaseAddress = new Uri(endpoint) };
+var cookies = new CookieContainer();
+if (idleTest)
+{
+    using var login = new HttpClient(new HttpClientHandler { CookieContainer = cookies }) { BaseAddress = new Uri(api.Urls.Single()) };
+    using var denied = await login.PostAsync("/app/negotiate?negotiateVersion=1", null, token);
+    if (denied.StatusCode != HttpStatusCode.Unauthorized) throw new InvalidOperationException("Anonymous negotiation was accepted.");
+    using var signedIn = await login.PostAsync("/test-login", null, token);
+    signedIn.EnsureSuccessStatusCode();
+}
 await using var client = new HubConnectionBuilder()
-    .WithUrl(api.Urls.Single() + "/app", HttpTransportType.WebSockets)
+    .WithUrl(api.Urls.Single() + "/app", HttpTransportType.WebSockets, options => options.Cookies = cookies)
     .WithAutomaticReconnect(Enumerable.Repeat(TimeSpan.FromSeconds(1), 120).ToArray())
     .Build();
 var reconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -37,8 +65,12 @@ client.On<string>("Changed", value => received.Writer.TryWrite(value));
 
 if (idleTest)
 {
-    await WaitForTunnel(ready: false);
+    using var initial = await http.GetAsync("/ready/compatibilityhub", token);
+    if (initial.StatusCode != HttpStatusCode.ServiceUnavailable)
+        throw new InvalidOperationException("An anonymous request or startup opened a tunnel.");
     await client.StartAsync(token);
+    await client.RefreshAuthenticationAsync(token);
+    Console.WriteLine("Verified authenticated negotiation and refresh.");
     // Stay connected well past both the idle timeout and the negotiate handoff window.
     await Task.Delay(TimeSpan.FromSeconds(18), token);
     await CheckDelivery("quiet connected client");
@@ -47,7 +79,7 @@ if (idleTest)
     await Task.Delay(TimeSpan.FromSeconds(3), token);
     using var idle = await http.GetAsync("/ready/compatibilityhub", token);
     if ((int)idle.StatusCode != 503) throw new InvalidOperationException("The SDK reopened an idle tunnel.");
-    await using var other = new HubConnectionBuilder().WithUrl(api.Urls.Single() + "/app").Build();
+    await using var other = new HubConnectionBuilder().WithUrl(api.Urls.Single() + "/app", options => options.Cookies = cookies).Build();
     await Task.WhenAll(client.StartAsync(token), other.StartAsync(token));
     await other.StopAsync(token);
     await CheckDelivery("after concurrent cold negotiations");

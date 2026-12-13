@@ -3,7 +3,6 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.Azure.SignalR;
 using Soenneker.SignalR.Relay.AspNetCore.Abstract;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -22,14 +21,13 @@ public static class SignalRRelayExtensions
         ArgumentNullException.ThrowIfNull(relayOptions);
         ValidateEndpoint(connectionString);
         RegisterManagement(builder, [connectionString]);
-        builder.AddAzureSignalR(options =>
+        return RegisterLifetimeManager(builder, relayOptions, options =>
         {
             options.AllowStatefulReconnects = true;
             if (relayOptions.TunnelIdleTimeout.HasValue) options.ServerStickyMode = ServerStickyMode.Required;
             options.ConnectionString = connectionString;
             options.Endpoints = [];
         });
-        return RegisterLifetimeManager(builder, relayOptions);
     }
 
     /// <summary>Opens application tunnels to two independent relays. The SDK negotiates clients on available endpoints.</summary>
@@ -46,14 +44,13 @@ public static class SignalRRelayExtensions
             throw new ArgumentException("Use distinct relay endpoints.", nameof(secondConnectionString));
 
         RegisterManagement(builder, [connectionString, secondConnectionString]);
-        builder.AddAzureSignalR(options =>
+        return RegisterLifetimeManager(builder, relayOptions, options =>
         {
             options.AllowStatefulReconnects = true;
             if (relayOptions.TunnelIdleTimeout.HasValue) options.ServerStickyMode = ServerStickyMode.Required;
             options.ConnectionString = null;
             options.Endpoints = [primary, second];
         });
-        return RegisterLifetimeManager(builder, relayOptions);
     }
 
     private static void RegisterManagement(ISignalRServerBuilder builder, string[] endpoints)
@@ -63,23 +60,25 @@ public static class SignalRRelayExtensions
             new SignalRRelayConnectionManager(endpoints, provider.GetRequiredService<IHttpClientFactory>()));
     }
 
-    private static ISignalRServerBuilder RegisterLifetimeManager(ISignalRServerBuilder builder, SignalRRelayOptions options)
+    private static ISignalRServerBuilder RegisterLifetimeManager(ISignalRServerBuilder builder, SignalRRelayOptions options, Action<ServiceOptions> configure)
     {
         if (options.TunnelIdleTimeout is TimeSpan timeout)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-            builder.Services.AddSingleton(new SignalRRelayOptions { TunnelIdleTimeout = timeout });
-            builder.Services.AddSingleton<IRelayTunnelDemand, RelayTunnelDemand>();
-            builder.Services.AddSingleton<ConnectionFactory>();
-            builder.Services.Replace(ServiceDescriptor.Singleton<Microsoft.Azure.SignalR.IConnectionFactory, RelayIdleConnectionFactory>());
+            builder.Services.Configure(configure);
+            builder.Services.AddSingleton(options);
+            builder.Services.AddSingleton(typeof(RelayHubTunnels<>));
             builder.Services.AddSingleton<MatcherPolicy, RelayNegotiatePolicy>();
         }
+        else
+        {
+            builder.AddAzureSignalR(configure);
+            var sdk = builder.Services.Last(d => !d.IsKeyedService && d.ServiceType == typeof(HubLifetimeManager<>));
+            builder.Services.Remove(sdk);
+            builder.Services.Add(ServiceDescriptor.DescribeKeyed(sdk.ServiceType, typeof(SignalRRelayExtensions), sdk.ImplementationType!, sdk.Lifetime));
+        }
 
-        var contract = typeof(HubLifetimeManager<>);
-        var sdk = builder.Services.Last(d => !d.IsKeyedService && d.ServiceType == contract);
-        builder.Services.Remove(sdk);
-        builder.Services.Add(ServiceDescriptor.DescribeKeyed(contract, typeof(SignalRRelayExtensions), sdk.ImplementationType!, sdk.Lifetime));
-        builder.Services.AddSingleton(contract, typeof(RelayHubLifetimeManager<>));
+        builder.Services.AddSingleton(typeof(HubLifetimeManager<>), typeof(RelayHubLifetimeManager<>));
         return builder;
     }
 

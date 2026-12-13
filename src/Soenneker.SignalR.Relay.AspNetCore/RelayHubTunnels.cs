@@ -1,39 +1,44 @@
-using Microsoft.AspNetCore.Connections;
-using Microsoft.Azure.SignalR;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 
 namespace Soenneker.SignalR.Relay.AspNetCore;
 
-internal sealed class RelayHubTunnels(TimeSpan timeout, CancellationToken stopping) : IDisposable
+internal sealed class RelayHubTunnels<THub>(IServiceProvider services, SignalRRelayOptions options,
+    IHostApplicationLifetime lifetime, ILogger<RelayHubTunnels<THub>> logger) : IRelayHubTunnels, IAsyncDisposable where THub : Hub
 {
     private readonly Lock _gate = new();
-    private readonly Dictionary<ConnectionContext, IServiceConnection> _connections = [];
-    private readonly HashSet<HubServiceEndpoint> _endpoints = [];
-    private readonly HashSet<HubServiceEndpoint> _attempted = [];
-    private TaskCompletionSource _connected = NewSignal();
-    private TaskCompletionSource _wake = NewSignal();
-    private int _users;
+    private readonly TimeSpan _idle = options.TunnelIdleTimeout!.Value;
+    private readonly CancellationTokenSource _shutdown = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
+    private Task<RelaySdkHost<THub>>? _session;
+    private Task _closing = Task.CompletedTask;
     private Timer? _timer;
+    private int _users;
     private long _released;
-    private long? _negotiated;
-    private bool _awake;
+    private long? _redirect;
+    private bool _disposed;
 
-    // A redirect and its client WebSocket arrive on separate requests.
-    public void AllowClientHandoff()
+    public HubLifetimeManager<THub> Current
     {
-        lock (_gate) _negotiated = Stopwatch.GetTimestamp();
+        get
+        {
+            lock (_gate)
+                return _session is { IsCompletedSuccessfully: true } ? _session.Result.Manager :
+                    throw new InvalidOperationException("No active SignalR relay host.");
+        }
     }
-
-    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public IDisposable Acquire()
     {
         lock (_gate)
         {
-            stopping.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _shutdown.Token.ThrowIfCancellationRequested();
             _users++;
-            _awake = true;
-            _wake.TrySetResult();
             return new RelayTunnelLease(Release);
         }
     }
@@ -42,10 +47,14 @@ internal sealed class RelayHubTunnels(TimeSpan timeout, CancellationToken stoppi
     {
         lock (_gate)
         {
-            if (--_users != 0) return;
+            if (--_users != 0 || _disposed) return;
             _released = Stopwatch.GetTimestamp();
-            _timer ??= new Timer(_ => Expire());
-            Schedule(timeout);
+            if (_timer == null)
+            {
+                using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+                _timer = new Timer(_ => Expire());
+            }
+            Schedule(_idle);
         }
     }
 
@@ -56,119 +65,86 @@ internal sealed class RelayHubTunnels(TimeSpan timeout, CancellationToken stoppi
     {
         lock (_gate)
         {
-            if (_users != 0 || !_awake) return;
-            var remaining = timeout - Stopwatch.GetElapsedTime(_released);
-            if (_negotiated is long redirected)
+            if (_disposed || _users != 0 || _session == null) return;
+            var remaining = _idle - Stopwatch.GetElapsedTime(_released);
+            if (_redirect is long sent)
             {
-                var grace = TimeSpan.FromSeconds(15) - Stopwatch.GetElapsedTime(redirected);
+                var grace = TimeSpan.FromSeconds(15) - Stopwatch.GetElapsedTime(sent);
                 if (grace > remaining) remaining = grace;
             }
-            if (remaining > TimeSpan.Zero)
-            {
-                Schedule(remaining);
-                return;
-            }
-
-            _awake = false;
-            _wake = NewSignal();
-            _attempted.Clear();
-            foreach (var (context, connection) in _connections)
-            {
-                _ = connection.StopAsync();
-                if (connection.Status == ServiceConnectionStatus.Connecting) context.Transport.Input.CancelPendingRead();
-            }
-            _connections.Clear();
+            if (remaining > TimeSpan.Zero) Schedule(remaining);
+            else Close();
         }
     }
 
-    public async Task<ConnectionContext> ConnectAsync(Func<CancellationToken, Task<ConnectionContext>> connect,
-        HubServiceEndpoint endpoint, IServiceConnection service, CancellationToken cancellationToken)
+    // Never overlap dispatchers, even if another request arrives while shutdown is in flight.
+    private void Close()
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping);
-        Task generation;
+        if (_session is not { } session) return;
+        _session = null;
+        _redirect = null;
+        _closing = Task.Run(async () =>
+        {
+            RelaySdkHost<THub> host;
+            try { host = await session; }
+            catch { return; } // Failed startup already disposed the host.
+            try { await host.DisposeAsync(); }
+            catch (Exception ex) { logger.LogError(ex, "Could not stop relay for {Hub}", typeof(THub).Name); }
+        });
+    }
+
+    public Task<RelaySdkHost<THub>> WaitUntilReadyAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            if (_endpoints.Add(endpoint)) endpoint.Online = false;
-            generation = _wake.Task;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_session == null || _session.IsFaulted || _session.IsCanceled)
+            {
+                var closing = _closing;
+                var stopping = _shutdown.Token;
+                // Startup belongs to all waiters, independently of any one HTTP request.
+                using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+                _session = Task.Run(async () =>
+                {
+                    await closing;
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                    deadline.CancelAfter(TimeSpan.FromMinutes(1));
+                    return await RelaySdkHost<THub>.StartAsync(services, deadline.Token);
+                });
+            }
+            return _session.WaitAsync(token);
         }
-        await generation.WaitAsync(linked.Token);
-        ConnectionContext context;
-        try { context = await connect(linked.Token); }
-        catch
+    }
+
+    public async Task HandleAsync(HttpContext context, RouteEndpoint route)
+    {
+        using var lease = Acquire();
+        RelaySdkHost<THub> host;
+        try { host = await WaitUntilReadyAsync(context.RequestAborted); }
+        catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
         {
-            MarkAttempted(endpoint, generation);
-            throw;
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
         }
+        await host.HandleAsync(context, route);
+        if (context.Response.StatusCode == StatusCodes.Status200OK && route.Metadata.GetMetadata<NegotiateMetadata>() != null)
+        {
+            lock (_gate) _redirect = Stopwatch.GetTimestamp();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
         lock (_gate)
         {
-            if (_awake && generation == _wake.Task)
-            {
-                _connections.Add(context, service);
-                _ = ObserveHandshakeAsync(endpoint, service, generation);
-            }
-            else
-            {
-                // The socket opened after its demand expired. Interrupt its pending SDK handshake.
-                context.Transport.Input.CancelPendingRead();
-            }
+            if (_disposed) return;
+            _disposed = true;
+            _timer?.Dispose();
+            Close();
         }
-        return context;
-    }
-
-    private async Task ObserveHandshakeAsync(HubServiceEndpoint endpoint, IServiceConnection service, Task generation)
-    {
-        await service.ConnectionInitializedTask;
-        MarkAttempted(endpoint, generation);
-    }
-
-    private void MarkAttempted(HubServiceEndpoint endpoint, Task generation)
-    {
-        lock (_gate)
-        {
-            if (generation != _wake.Task) return;
-            _attempted.Add(endpoint);
-            SignalChanged();
-        }
-    }
-
-    public void Forget(ConnectionContext context)
-    {
-        lock (_gate) _connections.Remove(context);
-    }
-
-    private void SignalChanged()
-    {
-        _connected.TrySetResult();
-        _connected = NewSignal();
-    }
-
-    public async Task WaitUntilReadyAsync(CancellationToken cancellationToken)
-    {
-        Task changed;
-        lock (_gate)
-        {
-            if (HasReadyConnection()) return;
-            changed = _connected.Task;
-        }
-
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping);
-        deadline.CancelAfter(TimeSpan.FromMinutes(1));
-        while (true)
-        {
-            await changed.WaitAsync(deadline.Token);
-            lock (_gate)
-            {
-                if (HasReadyConnection()) return;
-                changed = _connected.Task;
-            }
-        }
-    }
-
-    private bool HasReadyConnection() => _attempted.Count == _endpoints.Count &&
-        _connections.Values.Any(connection => connection.Status == ServiceConnectionStatus.Connected);
-
-    public void Dispose()
-    {
-        lock (_gate) _timer?.Dispose();
+        await _shutdown.CancelAsync();
+        await _closing;
+        _shutdown.Dispose();
     }
 }
