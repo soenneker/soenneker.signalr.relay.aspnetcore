@@ -1,10 +1,8 @@
 using System.Text.Json;
-using System.Data.Common;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.IdentityModel.JsonWebTokens;
-using System.Text;
 using Microsoft.Azure.SignalR.Management;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Azure.SignalR;
@@ -15,7 +13,7 @@ namespace Soenneker.SignalR.Relay.AspNetCore;
 internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, IHttpClientFactory clients) : ISignalRRelayConnectionManager, IDisposable, IAsyncDisposable
 {
     private readonly Dictionary<string, RelayManagementContexts> _contexts = connectionStrings.ToDictionary(endpoint => endpoint,
-        endpoint => new RelayManagementContexts(new ServiceManagerBuilder().WithOptions(options => options.ConnectionString = endpoint).BuildServiceManager()));
+        endpoint => new RelayManagementContexts(endpoint, new ServiceManagerBuilder().WithOptions(options => options.ConnectionString = endpoint).BuildServiceManager()));
 
 
     public async Task<bool> ExistsAsync(string hub, string connectionId, CancellationToken cancellationToken = default) =>
@@ -56,18 +54,15 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         if (operationId == Guid.Empty) throw new ArgumentException("Supply a unique operation ID.", nameof(operationId));
-        var origin = new ServiceEndpoint(endpoint).ServerEndpoint;
+        var origin = _contexts[endpoint].Origin;
         string action = invoke ? ":invoke" : ":send";
         var uri = new Uri(origin, $"api/hubs/{Uri.EscapeDataString(hub.ToLowerInvariant())}/{audience}/{Uri.EscapeDataString(name)}/{action}");
-        var settings = new DbConnectionStringBuilder { ConnectionString = endpoint };
-        var secret = (string)settings["AccessKey"];
-        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
         var jwt = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
         {
             Audience = $"{origin.Scheme}://{origin.Host}{uri.AbsolutePath}",
             Issuer = "azure-signalr",
             Expires = DateTime.UtcNow.AddMinutes(2),
-            SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256)
+            SigningCredentials = _contexts[endpoint].Credentials
         });
         using var request = new HttpRequestMessage(HttpMethod.Post, uri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
@@ -103,6 +98,15 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         ArgumentException.ThrowIfNullOrWhiteSpace(hub);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         token.ThrowIfCancellationRequested();
+        if (connectionStrings.Length == 1)
+        {
+            var (endpoint, ownsConnection, error) = await ProbeOwner(connectionStrings[0], hub, id, token);
+            token.ThrowIfCancellationRequested();
+            if (error is not null)
+                throw new RelayManagementException([], new Dictionary<Uri, Exception> { [_contexts[endpoint].Origin] = error });
+            return ownsConnection ? endpoint : null;
+        }
+
         using var probes = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = connectionStrings.Select(endpoint => ProbeOwner(endpoint, hub, id, probes.Token));
         var checkedOrigins = new List<Uri>();
@@ -115,7 +119,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
                 token.ThrowIfCancellationRequested();
                 if (ownsConnection) return endpoint;
 
-                var origin = new ServiceEndpoint(endpoint).ServerEndpoint;
+                var origin = _contexts[endpoint].Origin;
                 if (error is null) checkedOrigins.Add(origin);
                 else failures.Add(origin, error);
             }
@@ -146,12 +150,27 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
 
     private async Task OnAll(Func<string, Task> action, CancellationToken token)
     {
+        if (connectionStrings.Length == 1)
+        {
+            string endpoint = connectionStrings[0];
+            try
+            {
+                await action(endpoint);
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                throw new RelayManagementException([], new Dictionary<Uri, Exception> { [_contexts[endpoint].Origin] = error });
+            }
+            return;
+        }
+
         var outcomes = await Task.WhenAll(connectionStrings.Select(async endpoint =>
         {
-            var origin = new ServiceEndpoint(endpoint).ServerEndpoint;
+            var origin = _contexts[endpoint].Origin;
             try { await action(endpoint); return (Origin: origin, Error: (Exception?)null); }
             catch (Exception error) when (!token.IsCancellationRequested) { return (Origin: origin, Error: error); }
         }));
+        if (Array.TrueForAll(outcomes, static o => o.Error is null)) return;
         var failures = outcomes.Where(o => o.Error != null).ToDictionary(o => o.Origin, o => o.Error!);
         if (failures.Count > 0)
             throw new RelayManagementException(outcomes.Where(o => o.Error == null).Select(o => o.Origin).ToArray(), failures);

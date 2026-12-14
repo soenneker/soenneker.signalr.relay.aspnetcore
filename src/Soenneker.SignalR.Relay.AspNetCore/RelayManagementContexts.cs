@@ -1,9 +1,24 @@
+using System.Data.Common;
+using System.Text;
+using Microsoft.Azure.SignalR;
 using Microsoft.Azure.SignalR.Management;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Soenneker.SignalR.Relay.AspNetCore;
 
-internal sealed class RelayManagementContexts(ServiceManager manager) : IAsyncDisposable
+internal sealed class RelayManagementContexts(string endpoint, ServiceManager manager) : IAsyncDisposable
 {
+    internal Uri Origin { get; } = new ServiceEndpoint(endpoint).ServerEndpoint;
+
+    private readonly Lazy<SigningCredentials> _credentials = new(() =>
+    {
+        var settings = new DbConnectionStringBuilder { ConnectionString = endpoint };
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes((string)settings["AccessKey"]));
+        return new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+    });
+
+    internal SigningCredentials Credentials => _credentials.Value;
+
     private const int Capacity = 64;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Task<ServiceHubContext>> _contexts = new(StringComparer.Ordinal);
