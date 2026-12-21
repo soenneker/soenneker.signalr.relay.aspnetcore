@@ -171,19 +171,20 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         for (int i = 0; i < operations.Length; i++)
             operations[i] = TryEndpoint(connectionStrings[i], action, token);
 
-        Exception?[] outcomes = await Task.WhenAll(operations);
+        // Inspect the completed tasks directly instead of copying their results into another array.
+        await Task.WhenAll((Task[])operations);
         Dictionary<Uri, Exception>? failures = null;
-        for (int i = 0; i < outcomes.Length; i++)
+        for (int i = 0; i < operations.Length; i++)
         {
-            if (outcomes[i] is { } error)
+            if (operations[i].GetAwaiter().GetResult() is { } error)
                 (failures ??= []).Add(_contexts[connectionStrings[i]].Origin, error);
         }
 
         if (failures is null) return;
-        var successful = new List<Uri>(outcomes.Length - failures.Count);
-        for (int i = 0; i < outcomes.Length; i++)
+        var successful = new List<Uri>(operations.Length - failures.Count);
+        for (int i = 0; i < operations.Length; i++)
         {
-            if (outcomes[i] is null)
+            if (operations[i].GetAwaiter().GetResult() is null)
                 successful.Add(_contexts[connectionStrings[i]].Origin);
         }
         throw new RelayManagementException(successful, failures);
