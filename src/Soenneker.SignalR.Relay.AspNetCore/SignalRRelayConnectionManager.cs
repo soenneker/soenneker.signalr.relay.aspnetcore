@@ -108,9 +108,12 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         }
 
         using var probes = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var pending = connectionStrings.Select(endpoint => ProbeOwner(endpoint, hub, id, probes.Token));
-        var checkedOrigins = new List<Uri>();
-        var failures = new Dictionary<Uri, Exception>();
+        var pending = new Task<(string Endpoint, bool OwnsConnection, Exception? Error)>[connectionStrings.Length];
+        for (int i = 0; i < pending.Length; i++)
+            pending[i] = ProbeOwner(connectionStrings[i], hub, id, probes.Token);
+
+        List<Uri>? checkedOrigins = null;
+        Dictionary<Uri, Exception>? failures = null;
         try
         {
             await foreach (var completed in Task.WhenEach(pending).WithCancellation(token))
@@ -120,8 +123,8 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
                 if (ownsConnection) return endpoint;
 
                 var origin = _contexts[endpoint].Origin;
-                if (error is null) checkedOrigins.Add(origin);
-                else failures.Add(origin, error);
+                if (error is null) (checkedOrigins ??= []).Add(origin);
+                else (failures ??= []).Add(origin, error);
             }
         }
         finally
@@ -130,7 +133,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
             probes.Cancel();
         }
 
-        if (failures.Count > 0) throw new RelayManagementException(checkedOrigins, failures);
+        if (failures is not null) throw new RelayManagementException(checkedOrigins ?? [], failures);
         return null;
     }
 
@@ -164,16 +167,39 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
             return;
         }
 
-        var outcomes = await Task.WhenAll(connectionStrings.Select(async endpoint =>
+        var operations = new Task<Exception?>[connectionStrings.Length];
+        for (int i = 0; i < operations.Length; i++)
+            operations[i] = TryEndpoint(connectionStrings[i], action, token);
+
+        Exception?[] outcomes = await Task.WhenAll(operations);
+        Dictionary<Uri, Exception>? failures = null;
+        for (int i = 0; i < outcomes.Length; i++)
         {
-            var origin = _contexts[endpoint].Origin;
-            try { await action(endpoint); return (Origin: origin, Error: (Exception?)null); }
-            catch (Exception error) when (!token.IsCancellationRequested) { return (Origin: origin, Error: error); }
-        }));
-        if (Array.TrueForAll(outcomes, static o => o.Error is null)) return;
-        var failures = outcomes.Where(o => o.Error != null).ToDictionary(o => o.Origin, o => o.Error!);
-        if (failures.Count > 0)
-            throw new RelayManagementException(outcomes.Where(o => o.Error == null).Select(o => o.Origin).ToArray(), failures);
+            if (outcomes[i] is { } error)
+                (failures ??= []).Add(_contexts[connectionStrings[i]].Origin, error);
+        }
+
+        if (failures is null) return;
+        var successful = new List<Uri>(outcomes.Length - failures.Count);
+        for (int i = 0; i < outcomes.Length; i++)
+        {
+            if (outcomes[i] is null)
+                successful.Add(_contexts[connectionStrings[i]].Origin);
+        }
+        throw new RelayManagementException(successful, failures);
+    }
+
+    private static async Task<Exception?> TryEndpoint(string endpoint, Func<string, Task> action, CancellationToken token)
+    {
+        try
+        {
+            await action(endpoint);
+            return null;
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            return error;
+        }
     }
 
     public Task CloseAsync(string hub, string connectionId, string reason, CancellationToken cancellationToken = default)
