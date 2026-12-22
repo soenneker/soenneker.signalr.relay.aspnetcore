@@ -20,13 +20,16 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         await FindOwner(hub, connectionId, cancellationToken) is not null;
 
     public Task AddToGroupAsync(string hub, string connectionId, string group, CancellationToken cancellationToken = default) =>
-        OnOwner(hub, connectionId, (context, token) => context.Groups.AddToGroupAsync(connectionId, group, token), false, cancellationToken);
+        OnOwner(hub, connectionId, (connectionId, group), static (context, state, token) =>
+            context.Groups.AddToGroupAsync(state.connectionId, state.group, token), false, cancellationToken);
 
     public Task RemoveFromGroupAsync(string hub, string connectionId, string group, CancellationToken cancellationToken = default) =>
-        OnOwner(hub, connectionId, (context, token) => context.Groups.RemoveFromGroupAsync(connectionId, group, token), true, cancellationToken);
+        OnOwner(hub, connectionId, (connectionId, group), static (context, state, token) =>
+            context.Groups.RemoveFromGroupAsync(state.connectionId, state.group, token), true, cancellationToken);
 
     public Task SendAsync(string hub, string connectionId, string method, object?[] arguments, CancellationToken cancellationToken = default) =>
-        OnOwner(hub, connectionId, (context, token) => context.Clients.Client(connectionId).SendCoreAsync(method, arguments, token), false, cancellationToken);
+        OnOwner(hub, connectionId, (connectionId, method, arguments), static (context, state, token) =>
+            context.Clients.Client(state.connectionId).SendCoreAsync(state.method, state.arguments, token), false, cancellationToken);
 
     public async Task SendAsync(string hub, string connectionId, string method, object?[] arguments, Guid operationId, CancellationToken cancellationToken = default)
     {
@@ -35,7 +38,8 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     }
 
     public Task SendGroupAsync(string hub, string group, string method, object?[] arguments, Guid operationId, CancellationToken cancellationToken = default) =>
-        OnAll(endpoint => SendOnce(endpoint, hub, "groups", group, method, arguments, operationId, cancellationToken), cancellationToken);
+        OnAll((manager: this, hub, group, method, arguments, operationId), static (endpoint, state, token) =>
+            state.manager.SendOnce(endpoint, state.hub, "groups", state.group, state.method, state.arguments, state.operationId, token), cancellationToken);
 
     public async Task<T> InvokeAsync<T>(string hub, string connectionId, string method, object?[] arguments, Guid operationId, CancellationToken cancellationToken = default)
     {
@@ -78,11 +82,12 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     public async Task<T> InvokeAsync<T>(string hub, string connectionId, string method, object?[] arguments, CancellationToken cancellationToken = default)
     {
         var owner = await FindOwner(hub, connectionId, cancellationToken) ?? throw new KeyNotFoundException("Connection is offline.");
-        return await _contexts[owner].UseAsync(hub, cancellationToken,
-            context => context.Clients.Client(connectionId).InvokeCoreAsync<T>(method, arguments, cancellationToken));
+        return await _contexts[owner].UseAsync(hub, cancellationToken, (connectionId, method, arguments),
+            static (context, state, token) => context.Clients.Client(state.connectionId).InvokeCoreAsync<T>(state.method, state.arguments, token));
     }
 
-    private async Task OnOwner(string hub, string connectionId, Func<ServiceHubContext, CancellationToken, Task> action, bool allowAbsent, CancellationToken token)
+    private async Task OnOwner<TState>(string hub, string connectionId, TState state, Func<ServiceHubContext, TState, CancellationToken, Task> action,
+        bool allowAbsent, CancellationToken token)
     {
         var owner = await FindOwner(hub, connectionId, token);
         if (owner is null)
@@ -90,7 +95,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
             if (allowAbsent) return;
             throw new KeyNotFoundException("Connection is offline.");
         }
-        await _contexts[owner].UseAsync(hub, token, context => action(context, token));
+        await _contexts[owner].UseAsync(hub, token, state, action);
     }
 
     private async Task<string?> FindOwner(string hub, string id, CancellationToken token)
@@ -108,6 +113,28 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         }
 
         using var probes = CancellationTokenSource.CreateLinkedTokenSource(token);
+        if (connectionStrings.Length == 2)
+        {
+            var first = ProbeOwner(connectionStrings[0], hub, id, probes.Token);
+            var second = ProbeOwner(connectionStrings[1], hub, id, probes.Token);
+            try
+            {
+                // Prefer an already available answer, but never wait behind a stalled replica.
+                var ready = first.IsCompleted ? first : second.IsCompleted ? second : await Task.WhenAny(first, second).WaitAsync(token);
+                var answer = await ready;
+                token.ThrowIfCancellationRequested();
+                if (answer.OwnsConnection) return answer.Endpoint;
+
+                var other = await (ready == first ? second : first).WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (other.OwnsConnection) return other.Endpoint;
+                if (answer.Error is not null || other.Error is not null)
+                    throw PairFailure(answer.Endpoint, answer.Error, other.Endpoint, other.Error);
+                return null;
+            }
+            finally { probes.Cancel(); }
+        }
+
         var pending = new Task<(string Endpoint, bool OwnsConnection, Exception? Error)>[connectionStrings.Length];
         for (int i = 0; i < pending.Length; i++)
             pending[i] = ProbeOwner(connectionStrings[i], hub, id, probes.Token);
@@ -141,7 +168,7 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     {
         try
         {
-            var found = await _contexts[endpoint].UseAsync(hub, token, context => context.ClientManager.ConnectionExistsAsync(id, token));
+            var found = await _contexts[endpoint].UseAsync(hub, token, id, static (context, connection, ct) => context.ClientManager.ConnectionExistsAsync(connection, ct));
             return (endpoint, found, null);
         }
         catch (Exception error)
@@ -151,14 +178,14 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         }
     }
 
-    private async Task OnAll(Func<string, Task> action, CancellationToken token)
+    private async Task OnAll<TState>(TState state, Func<string, TState, CancellationToken, Task> action, CancellationToken token)
     {
         if (connectionStrings.Length == 1)
         {
             string endpoint = connectionStrings[0];
             try
             {
-                await action(endpoint);
+                await action(endpoint, state, token);
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {
@@ -167,9 +194,23 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
             return;
         }
 
+        if (connectionStrings.Length == 2)
+        {
+            var first = TryEndpoint(connectionStrings[0], state, action, token);
+            var second = TryEndpoint(connectionStrings[1], state, action, token);
+            if (!first.IsCompletedSuccessfully || !second.IsCompletedSuccessfully)
+                await Task.WhenAll((Task)first, second);
+
+            var firstError = first.GetAwaiter().GetResult();
+            var secondError = second.GetAwaiter().GetResult();
+            if (firstError is not null || secondError is not null)
+                throw PairFailure(connectionStrings[0], firstError, connectionStrings[1], secondError);
+            return;
+        }
+
         var operations = new Task<Exception?>[connectionStrings.Length];
         for (int i = 0; i < operations.Length; i++)
-            operations[i] = TryEndpoint(connectionStrings[i], action, token);
+            operations[i] = TryEndpoint(connectionStrings[i], state, action, token);
 
         // Inspect the completed tasks directly instead of copying their results into another array.
         await Task.WhenAll((Task[])operations);
@@ -190,11 +231,22 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
         throw new RelayManagementException(successful, failures);
     }
 
-    private static async Task<Exception?> TryEndpoint(string endpoint, Func<string, Task> action, CancellationToken token)
+    private RelayManagementException PairFailure(string first, Exception? firstError, string second, Exception? secondError)
+    {
+        var failed = new Dictionary<Uri, Exception>(2);
+        var succeeded = new List<Uri>(1);
+        if (firstError is null) succeeded.Add(_contexts[first].Origin);
+        else failed.Add(_contexts[first].Origin, firstError);
+        if (secondError is null) succeeded.Add(_contexts[second].Origin);
+        else failed.Add(_contexts[second].Origin, secondError);
+        return new RelayManagementException(succeeded, failed);
+    }
+
+    private static async Task<Exception?> TryEndpoint<TState>(string endpoint, TState state, Func<string, TState, CancellationToken, Task> action, CancellationToken token)
     {
         try
         {
-            await action(endpoint);
+            await action(endpoint, state, token);
             return null;
         }
         catch (Exception error) when (!token.IsCancellationRequested)
@@ -207,13 +259,25 @@ internal sealed class SignalRRelayConnectionManager(string[] connectionStrings, 
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hub);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
-        return OnAll(endpoint => CloseOnEndpoint(endpoint, hub, connectionId, reason, cancellationToken), cancellationToken);
+        return OnAll((manager: this, hub, connectionId, reason), static (endpoint, state, token) =>
+            state.manager._contexts[endpoint].UseAsync(state.hub, token, (state.connectionId, state.reason),
+                static (context, request, ct) => context.ClientManager.CloseConnectionAsync(request.connectionId, request.reason, ct)), cancellationToken);
     }
 
-    private Task CloseOnEndpoint(string endpoint, string hub, string connectionId, string reason, CancellationToken token) =>
-        _contexts[endpoint].UseAsync(hub, token, context => context.ClientManager.CloseConnectionAsync(connectionId, reason, token));
+    public ValueTask DisposeAsync()
+    {
+        if (_contexts.Count == 1)
+        {
+            foreach (var entry in _contexts)
+                return entry.Value.DisposeAsync();
+        }
 
-    public ValueTask DisposeAsync() => new(Task.WhenAll(_contexts.Values.Select(cache => cache.DisposeAsync().AsTask())));
+        var disposals = new Task[_contexts.Count];
+        int index = 0;
+        foreach (var entry in _contexts)
+            disposals[index++] = entry.Value.DisposeAsync().AsTask();
+        return new ValueTask(Task.WhenAll(disposals));
+    }
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 }

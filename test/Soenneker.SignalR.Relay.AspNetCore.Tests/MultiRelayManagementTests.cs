@@ -15,6 +15,31 @@ namespace Soenneker.SignalR.Relay.AspNetCore.Tests;
 public sealed class MultiRelayManagementTests
 {
     [Test]
+    public async Task SingleRelayReusesTheContextAndHonorsCancellation()
+    {
+        int deletes = 0;
+        await using var endpoint = await StartEndpoint(() => Interlocked.Increment(ref deletes), (_, id) => Task.FromResult(id == "online"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSignalR().AddSignalRRelay(
+            $"Endpoint={endpoint.Urls.Single()};AccessKey=local-test-endpoint-key-000000000000000001;");
+        await using var api = builder.Build();
+        var manager = api.Services.GetRequiredService<ISignalRRelayConnectionManager>();
+        try
+        {
+            await Assert.That(await manager.ExistsAsync("apphub", "online", timeout.Token)).IsTrue();
+            await manager.RemoveFromGroupAsync("apphub", "absent", "group", timeout.Token);
+            await manager.CloseAsync("apphub", "absent", "reason", timeout.Token);
+            await Assert.That(deletes).IsEqualTo(1);
+            await Assert.That(async () => await manager.ExistsAsync("apphub", "online", new CancellationToken(true)))
+                .Throws<OperationCanceledException>();
+            await ((IAsyncDisposable)manager).DisposeAsync();
+            await ((IAsyncDisposable)manager).DisposeAsync();
+        }
+        finally { await endpoint.StopAsync(); }
+    }
+
+    [Test]
     public async Task RevokeContactsBothRelaysAndReportsAnUnavailableEndpoint()
     {
         int firstCalls = 0, secondCalls = 0;

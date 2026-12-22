@@ -34,16 +34,21 @@ internal sealed class RelayHubTunnels<THub>(IServiceProvider services, SignalRRe
 
     public IDisposable Acquire()
     {
+        Enter();
+        return new RelayTunnelLease(Release);
+    }
+
+    internal void Enter()
+    {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _shutdown.Token.ThrowIfCancellationRequested();
             _users++;
-            return new RelayTunnelLease(Release);
         }
     }
 
-    private void Release()
+    internal void Release()
     {
         lock (_gate)
         {

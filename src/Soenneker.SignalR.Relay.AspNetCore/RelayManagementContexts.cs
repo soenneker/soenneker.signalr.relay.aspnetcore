@@ -26,14 +26,7 @@ internal sealed class RelayManagementContexts(string endpoint, ServiceManager ma
     private int _users;
     private Task? _disposal;
 
-    public Task UseAsync(string hub, CancellationToken token, Func<ServiceHubContext, Task> action) =>
-        UseAsync(hub, token, async context =>
-        {
-            await action(context).ConfigureAwait(false);
-            return true;
-        });
-
-    public async Task<T> UseAsync<T>(string hub, CancellationToken token, Func<ServiceHubContext, Task<T>> action)
+    private Task<ServiceHubContext>? Acquire(string hub, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         Task<ServiceHubContext>? shared;
@@ -48,20 +41,45 @@ internal sealed class RelayManagementContexts(string endpoint, ServiceManager ma
             }
             _users++;
         }
+        return shared;
+    }
+
+    private void Release()
+    {
+        lock (_gate)
+            if (--_users == 0 && _disposal != null) _drained.TrySetResult();
+    }
+
+    public async Task UseAsync<TState>(string hub, CancellationToken token, TState state, Func<ServiceHubContext, TState, CancellationToken, Task> action)
+    {
+        var shared = Acquire(hub, token);
         try
         {
             if (shared != null)
-                return await action(await shared.WaitAsync(token).ConfigureAwait(false)).ConfigureAwait(false);
+            {
+                await action(await shared.WaitAsync(token).ConfigureAwait(false), state, token).ConfigureAwait(false);
+                return;
+            }
 
             // Overflow hubs use a private context so arbitrary names cannot grow the cache.
             await using var temporary = await manager.CreateHubContextAsync(hub, token).ConfigureAwait(false);
-            return await action(temporary).ConfigureAwait(false);
+            await action(temporary, state, token).ConfigureAwait(false);
         }
-        finally
+        finally { Release(); }
+    }
+
+    public async Task<T> UseAsync<TState, T>(string hub, CancellationToken token, TState state, Func<ServiceHubContext, TState, CancellationToken, Task<T>> action)
+    {
+        var shared = Acquire(hub, token);
+        try
         {
-            lock (_gate)
-                if (--_users == 0 && _disposal != null) _drained.TrySetResult();
+            if (shared != null)
+                return await action(await shared.WaitAsync(token).ConfigureAwait(false), state, token).ConfigureAwait(false);
+
+            await using var temporary = await manager.CreateHubContextAsync(hub, token).ConfigureAwait(false);
+            return await action(temporary, state, token).ConfigureAwait(false);
         }
+        finally { Release(); }
     }
 
     public ValueTask DisposeAsync()
@@ -79,7 +97,19 @@ internal sealed class RelayManagementContexts(string endpoint, ServiceManager ma
         await _drained.Task.ConfigureAwait(false);
         try
         {
-            await Task.WhenAll(_contexts.Values.Select(DisposeContext)).ConfigureAwait(false);
+            if (_contexts.Count == 0) return;
+            if (_contexts.Count == 1)
+            {
+                foreach (var entry in _contexts)
+                    await DisposeContext(entry.Value).ConfigureAwait(false);
+                return;
+            }
+
+            var disposals = new Task[_contexts.Count];
+            int index = 0;
+            foreach (var entry in _contexts)
+                disposals[index++] = DisposeContext(entry.Value);
+            await Task.WhenAll(disposals).ConfigureAwait(false);
         }
         finally
         {

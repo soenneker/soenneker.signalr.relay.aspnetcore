@@ -43,48 +43,69 @@ internal sealed class RelayHubLifetimeManager<THub>(
         }
     }
 
-    private async Task WithTunnelAsync(Func<HubLifetimeManager<THub>, Task> operation, CancellationToken cancellationToken)
+    private async Task WithTunnelAsync<TState>(TState state, Func<HubLifetimeManager<THub>, TState, CancellationToken, Task> operation,
+        CancellationToken token)
     {
-        using var lease = tunnels?.Acquire();
-        var manager = persistent ?? (await tunnels!.WaitUntilReadyAsync(cancellationToken)).Manager;
-        await operation(manager);
+        // The operation owns exactly one use until the SDK task settles.
+        tunnels?.Enter();
+        try
+        {
+            var manager = persistent ?? (await tunnels!.WaitUntilReadyAsync(token)).Manager;
+            await operation(manager, state, token);
+        }
+        finally
+        {
+            tunnels?.Release();
+        }
     }
 
     public override Task SendAllAsync(string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendAllAsync(methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((methodName, args), static (sdk, state, token) =>
+            sdk.SendAllAsync(state.methodName, state.args, token), cancellationToken);
 
     public override Task SendAllExceptAsync(string methodName, object?[] args, IReadOnlyList<string> excludedConnectionIds, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendAllExceptAsync(methodName, args, excludedConnectionIds, cancellationToken), cancellationToken);
+        WithTunnelAsync((methodName, args, excludedConnectionIds), static (sdk, state, token) =>
+            sdk.SendAllExceptAsync(state.methodName, state.args, state.excludedConnectionIds, token), cancellationToken);
 
     public override Task SendConnectionAsync(string connectionId, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendConnectionAsync(connectionId, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((connectionId, methodName, args), static (sdk, state, token) =>
+            sdk.SendConnectionAsync(state.connectionId, state.methodName, state.args, token), cancellationToken);
 
     public override Task SendConnectionsAsync(IReadOnlyList<string> connectionIds, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendConnectionsAsync(connectionIds, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((connectionIds, methodName, args), static (sdk, state, token) =>
+            sdk.SendConnectionsAsync(state.connectionIds, state.methodName, state.args, token), cancellationToken);
 
     public override Task SendGroupAsync(string groupName, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendGroupAsync(groupName, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((groupName, methodName, args), static (sdk, state, token) =>
+            sdk.SendGroupAsync(state.groupName, state.methodName, state.args, token), cancellationToken);
 
     public override Task SendGroupsAsync(IReadOnlyList<string> groupNames, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendGroupsAsync(groupNames, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((groupNames, methodName, args), static (sdk, state, token) =>
+            sdk.SendGroupsAsync(state.groupNames, state.methodName, state.args, token), cancellationToken);
 
     public override Task SendGroupExceptAsync(string groupName, string methodName, object?[] args, IReadOnlyList<string> excludedConnectionIds, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendGroupExceptAsync(groupName, methodName, args, excludedConnectionIds, cancellationToken), cancellationToken);
+        WithTunnelAsync((groupName, methodName, args, excludedConnectionIds), static (sdk, state, token) =>
+            sdk.SendGroupExceptAsync(state.groupName, state.methodName, state.args, state.excludedConnectionIds, token), cancellationToken);
 
     public override Task SendUserAsync(string userId, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendUserAsync(userId, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((userId, methodName, args), static (sdk, state, token) =>
+            sdk.SendUserAsync(state.userId, state.methodName, state.args, token), cancellationToken);
 
     public override Task SendUsersAsync(IReadOnlyList<string> userIds, string methodName, object?[] args, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.SendUsersAsync(userIds, methodName, args, cancellationToken), cancellationToken);
+        WithTunnelAsync((userIds, methodName, args), static (sdk, state, token) =>
+            sdk.SendUsersAsync(state.userIds, state.methodName, state.args, token), cancellationToken);
 
     public override Task AddToGroupAsync(string connectionId, string groupName, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.AddToGroupAsync(connectionId, groupName, cancellationToken), cancellationToken);
+        WithTunnelAsync((connectionId, groupName), static (sdk, state, token) =>
+            sdk.AddToGroupAsync(state.connectionId, state.groupName, token), cancellationToken);
 
     public override Task RemoveFromGroupAsync(string connectionId, string groupName, CancellationToken cancellationToken) =>
-        WithTunnelAsync(sdk => sdk.RemoveFromGroupAsync(connectionId, groupName, cancellationToken), cancellationToken);
+        WithTunnelAsync((connectionId, groupName), static (sdk, state, token) =>
+            sdk.RemoveFromGroupAsync(state.connectionId, state.groupName, token), cancellationToken);
 
     public override Task SetConnectionResultAsync(string connectionId, CompletionMessage result) =>
-        WithTunnelAsync(sdk => sdk.SetConnectionResultAsync(connectionId, result), CancellationToken.None);
+        WithTunnelAsync((connectionId, result), static (sdk, state, token) =>
+            sdk.SetConnectionResultAsync(state.connectionId, state.result), CancellationToken.None);
 
     public override bool TryGetReturnType(string invocationId, [NotNullWhen(true)] out Type? type) => Current.TryGetReturnType(invocationId, out type);
 }
